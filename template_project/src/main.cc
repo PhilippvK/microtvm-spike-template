@@ -36,7 +36,7 @@
 #include <tvm/runtime/crt/graph_executor_module.h>
 #endif
 
-// #define DBG
+#define DBG
 #ifdef DBG
 FILE *fp;
 #define dbginit() fp = fopen("/tmp/test.txt", "w+");

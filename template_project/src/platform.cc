@@ -101,19 +101,24 @@ size_t TVMPlatformFormatMessage(char* out_buf, size_t out_buf_size_bytes, const 
 
 // Allocate memory for use by TVM.
 tvm_crt_error_t TVMPlatformMemoryAllocate(size_t num_bytes, DLDevice dev, void** out_ptr) {
-  // TVMLogf("Alloc: %u\n", num_bytes);
-  return memory_manager->Allocate(memory_manager, num_bytes, dev, out_ptr);
+  TVMLogf("Alloc: %u\n", num_bytes);
+  TVMLogf("memory=%p\n", memory);
+  TVMLogf("sizeof(memory)=%u\n", sizeof(memory));
+  TVMLogf("&memory[-1]=%p\n", memory+sizeof(memory)-1);
+  tvm_crt_error_t err = memory_manager->Allocate(memory_manager, num_bytes, dev, out_ptr);
+  TVMLogf("OutPtr: %p Err: %d\n", *out_ptr, err);
+  return err;
 }
 
 // Free memory used by TVM.
 tvm_crt_error_t TVMPlatformMemoryFree(void* ptr, DLDevice dev) {
-  // TVMLogf("Free\n");
+  TVMLogf("Free %p\n", ptr);
   return memory_manager->Free(memory_manager, ptr, dev);
 }
 
 // Start a device timer.
 tvm_crt_error_t TVMPlatformTimerStart() {
-  // TVMLogf("Start\n");
+  TVMLogf("Start\n");
   if (g_microtvm_timer_running) {
     std::cerr << "timer already running" << std::endl;
     return kTvmErrorPlatformTimerBadState;
@@ -126,7 +131,7 @@ tvm_crt_error_t TVMPlatformTimerStart() {
 
 // Stop the running device timer and get the elapsed time (in microseconds).
 tvm_crt_error_t TVMPlatformTimerStop(double* elapsed_time_seconds) {
-  // TVMLogf("Stop\n");
+  TVMLogf("Stop\n");
   if (!g_microtvm_timer_running) {
     std::cerr << "timer not running" << std::endl;
     return kTvmErrorPlatformTimerBadState;
@@ -138,7 +143,7 @@ tvm_crt_error_t TVMPlatformTimerStop(double* elapsed_time_seconds) {
   // *elapsed_time_seconds = 0.042;
   uint64_t microtvm_stop_time = rdcycle64();
   *elapsed_time_seconds = (microtvm_stop_time - g_microtvm_start_time) / (float)(SPIKE_CPU_FREQ_HZ);
-  // TVMLogf("delta: %f\n", *elapsed_time_seconds);
+  TVMLogf("delta: %f\n", *elapsed_time_seconds);
   g_microtvm_timer_running = 0;
   return kTvmErrorNoError;
 }
@@ -153,7 +158,7 @@ static_assert(RAND_MAX >= (1 << 8), "RAND_MAX is smaller than acceptable");
 unsigned int random_seed = 0;
 // Fill a buffer with random data.
 tvm_crt_error_t TVMPlatformGenerateRandom(uint8_t* buffer, size_t num_bytes) {
-  // TVMLogf("TVMPlatformGenerateRandom\n");
+  TVMLogf("TVMPlatformGenerateRandom\n");
   // if (random_seed == 0) {
   //   // random_seed = (unsigned int)time(NULL);
   //   random_seed = 42;
@@ -168,7 +173,8 @@ tvm_crt_error_t TVMPlatformGenerateRandom(uint8_t* buffer, size_t num_bytes) {
 // Initialize TVM inference.
 tvm_crt_error_t TVMPlatformInitialize() {
   int status =
-      PageMemoryManagerCreate(&memory_manager, memory, sizeof(memory), 8 /* page_size_log2 */);
+      // PageMemoryManagerCreate(&memory_manager, memory, sizeof(memory), 8 /* page_size_log2 */);
+      PageMemoryManagerCreate(&memory_manager, memory, sizeof(memory), 10 /* page_size_log2 */);
   if (status != 0) {
     fprintf(stderr, "error initiailizing memory manager\n");
     return kTvmErrorPlatformMemoryManagerInitialized;
