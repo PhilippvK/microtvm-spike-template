@@ -17,7 +17,9 @@
 
 import fcntl
 import multiprocessing
+import atexit
 import os
+import sys
 import shlex
 import os.path
 import pathlib
@@ -26,18 +28,54 @@ import shutil
 import logging
 import subprocess
 import tarfile
+import tempfile
 import time
 import distutils.util
 
+
+import warnings
+
 from tvm.micro.project_api import server
 
+# Common Utils
+import os
+import logging
+
 _LOG = logging.getLogger(__name__)
-_LOG.setLevel(logging.WARNING)
+
+def str2bool(value, allow_none=False):
+    if value is None:
+        assert allow_none, "str2bool received None value while allow_none=False"
+        return value
+    return bool(value) if isinstance(value, (int, bool)) else bool(distutils.util.strtobool(value))
+
+
+PRINT = str2bool(os.environ.get("MICROTVM_API_PRINT", False))
+_LOG.setLevel(logging.INFO if PRINT else logging.WARNING)
+
+MODEL_LIBRARY_FORMAT_RELPATH = "model.tar"
+def check_call(cmd_args, *args, quiet: bool = True, **kwargs):
+    cwd_str = "" if "cwd" not in kwargs else f" (in cwd: {kwargs['cwd']})"
+    _LOG.info("run%s: %s", cwd_str, " ".join(shlex.quote(str(a)) for a in cmd_args))
+    if quiet:
+        kwargs["stderr"] = subprocess.DEVNULL
+        kwargs["stdout"] = subprocess.DEVNULL
+    return subprocess.check_call(cmd_args, *args, **kwargs)
+
+
+def debug_print(*args, **kwargs):
+    if PRINT:
+        print(*args, **kwargs)
+
+warnings.simplefilter("ignore", ResourceWarning)
+warnings.simplefilter("ignore", DeprecationWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+# ---
 
 SPIKE_EXE = "spike"
 SPIKE_PK = "pk"
 
-PROJECT_DIR = pathlib.Path(os.path.dirname(__file__) or os.path.getcwd())
+PROJECT_DIR = pathlib.Path(os.path.dirname(__file__) or os.getcwd())
 
 
 MODEL_LIBRARY_FORMAT_RELPATH = "model.tar"
@@ -49,6 +87,8 @@ IS_TEMPLATE = not os.path.exists(os.path.join(PROJECT_DIR, MODEL_LIBRARY_FORMAT_
 # WORKSPACE_SIZE_BYTES = 2 * 1024 * 1024
 WORKSPACE_SIZE_BYTES = 1 * 1024 * 1024
 
+CPU_FREQ = 100e6
+
 CMAKEFILE_FILENAME = "CMakeLists.txt"
 
 # The build target given to make
@@ -58,22 +98,9 @@ ARCH = "rv32gc"
 ABI = "ilp32d"
 TRIPLE = "riscv32-unknown-elf"
 TOOLCHAIN = "gcc"
-NPROC = multiprocessing.cpu_count()
+NPROC = int(os.environ.get("NPROC", multiprocessing.cpu_count()))
 VLEN = 128
 ELEN = 64
-
-
-def str2bool(value, allow_none=False):
-    if value is None:
-        assert allow_none, "str2bool received None value while allow_none=False"
-        return value
-    return bool(value) if isinstance(value, (int, bool)) else bool(distutils.util.strtobool(value))
-
-
-def check_call(cmd_args, *args, **kwargs):
-    cwd_str = "" if "cwd" not in kwargs else f" (in cwd: {kwargs['cwd']})"
-    _LOG.info("run%s: %s", cwd_str, " ".join(shlex.quote(a) for a in cmd_args))
-    return subprocess.check_call(cmd_args, *args, **kwargs)
 
 
 class Handler(server.ProjectAPIHandler):
@@ -82,6 +109,9 @@ class Handler(server.ProjectAPIHandler):
     def __init__(self):
         super(Handler, self).__init__()
         self._proc = None
+        if DBG:
+            self.elfdest = tempfile.mkstemp(dir="/tmp/elfs")[1]
+            self.outputs = b""
 
     def server_info_query(self, tvm_version):
         return server.ServerInfo(
@@ -204,6 +234,20 @@ class Handler(server.ProjectAPIHandler):
                     type="str",
                     help="Additional arguments added to the pk command line.",
                 ),
+                server.ProjectOption(
+                    "cpu_freq",
+                    optional=["generate_project", "build"],  # TODO: check
+                    type="int",
+                    default=CPU_FREQ,
+                    help="Sets the value of ETISS_CPU_FREQ_HZ.",
+                ),
+                server.ProjectOption(
+                    "support_dir",
+                    optional=["generate_project", "build"],
+                    default=None,
+                    type="str",
+                    help="Path to support directory",
+                ),
             ],
         )
 
@@ -271,6 +315,14 @@ class Handler(server.ProjectAPIHandler):
         os.mkdir(cmake_path)
         shutil.copytree(current_dir / "cmake", cmake_path, dirs_exist_ok=True)
 
+        support_path = project_dir / "support"
+        os.mkdir(support_path)
+        default_support_dir = current_dir / "support"
+        support_dir = options.get("support_dir", default_support_dir)
+        assert support_dir is not None
+        assert pathlib.Path(support_dir).is_dir(), f"Missing: {support_dir}"
+        shutil.copytree(support_dir, support_path, dirs_exist_ok=True)
+
         # Populate crt-config.h
         crt_config_dir = project_dir / "crt_config"
         crt_config_dir.mkdir()
@@ -292,12 +344,15 @@ class Handler(server.ProjectAPIHandler):
         )
 
     def build(self, options):
+        debug_print("build")
         build_dir = PROJECT_DIR / "build"
         build_dir.mkdir()
         cmake_args = []
         debug = options.get("debug", False)
         build_type = "Debug" if debug else "Release"
         cmake_args.append(f"-DCMAKE_BUILD_TYPE={build_type}")
+        cpu_freq = options.get("cpu_freq", CPU_FREQ)
+        cmake_args.append(f"-DSPIKE_CPU_FREQ_HZ={cpu_freq}")
         cmake_args.append("-DTOOLCHAIN=" + options.get("toolchain", TOOLCHAIN))
         llvm_dir = options.get("llvm_dir", None)
         if llvm_dir:
@@ -307,12 +362,9 @@ class Handler(server.ProjectAPIHandler):
         cmake_args.append("-DRISCV_ABI=" + options.get("abi", ABI))
         cmake_args.append("-DRISCV_ELF_GCC_PREFIX=" + options.get("gcc_prefix", ""))
         cmake_args.append("-DRISCV_ELF_GCC_BASENAME=" + options.get("gcc_name", TRIPLE))
-        if str2bool(options.get("quiet"), True):
-            check_call(["cmake", "..", *cmake_args], cwd=build_dir, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-            check_call(["make", f"-j{NPROC}"], cwd=build_dir, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-        else:
-            check_call(["cmake", "..", *cmake_args], cwd=build_dir)
-            check_call(["make", f"-j{NPROC}"], cwd=build_dir)
+        quiet = str2bool(options.get("quiet"), True)
+        check_call(["cmake", "-S", PROJECT_DIR, "-B", build_dir, *cmake_args], cwd=build_dir, quiet=quiet)
+        check_call(["cmake", "--build", build_dir, f"-j{NPROC}"], cwd=build_dir, quiet=quiet)
 
     def flash(self, options):
         pass  # Flashing does nothing on host.
@@ -324,7 +376,7 @@ class Handler(server.ProjectAPIHandler):
         assert (new_flag & os.O_NONBLOCK) != 0, "Cannot set file descriptor {fd} to non-blocking"
 
     def open_transport(self, options):
-        # print("open_transport")
+        debug_print("open_transport")
         isa = options.get("arch", ARCH)
         if isa is None:
             isa = ARCH
@@ -350,6 +402,7 @@ class Handler(server.ProjectAPIHandler):
         )
         self._set_nonblock(self._proc.stdin.fileno())
         self._set_nonblock(self._proc.stdout.fileno())
+        atexit.register(lambda: self.close_transport())
         return server.TransportTimeouts(
             session_start_retry_timeout_sec=0,
             session_start_timeout_sec=0,
@@ -357,7 +410,11 @@ class Handler(server.ProjectAPIHandler):
         )
 
     def close_transport(self):
-        # print("close_transport")
+        debug_print("close_transport")
+        if DBG:
+            outfile = str(self.elfdest) + ".out"
+            with open(outfile, "wb") as f:
+                f.write(self.outputs)
         if self._proc is not None:
             proc = self._proc
             self._proc = None
@@ -376,7 +433,7 @@ class Handler(server.ProjectAPIHandler):
         return True
 
     def read_transport(self, n, timeout_sec):
-        # print("read_transport", n)
+        debug_print("read_transport", n)
         if self._proc is None:
             raise server.TransportClosedError()
 
@@ -392,19 +449,23 @@ class Handler(server.ProjectAPIHandler):
         if not to_return:
             self.close_transport()
             raise server.TransportClosedError()
-        # print("ret", to_return)
+
+        debug_print("ret", to_return, len(to_return))
+
+        assert len(to_return) == n
+        if DBG:
+            self.outputs += to_return
 
         return to_return
 
     def write_transport(self, data, timeout_sec):
-        # print("write_transport", data)
+        debug_print("write_transport", data, len(data))
         if self._proc is None:
             raise server.TransportClosedError()
 
         fd = self._proc.stdin.fileno()
         end_time = None if timeout_sec is None else time.monotonic() + timeout_sec
 
-        # data_len = len(data)
         while data:
             self._await_ready([], [fd], end_time=end_time)
             try:
